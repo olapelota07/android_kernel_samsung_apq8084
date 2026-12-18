@@ -274,6 +274,7 @@ struct binder_node {
 	unsigned pending_weak_ref:1;
 	unsigned has_async_transaction:1;
 	unsigned accept_fds:1;
+	unsigned txn_security_ctx:1;
 	unsigned min_priority:8;
 	struct list_head async_todo;
 };
@@ -401,6 +402,7 @@ struct binder_transaction {
 	struct binder_buffer *buffer;
 	unsigned int	code;
 	unsigned int	flags;
+	binder_uintptr_t security_ctx;	/* address in the target, or 0 */
 	long	priority;
 	long	saved_priority;
 	kuid_t	sender_euid;
@@ -1636,6 +1638,8 @@ static int binder_translate_binder(struct flat_binder_object *fp,
 
 		node->min_priority = fp->flags & FLAT_BINDER_FLAG_PRIORITY_MASK;
 		node->accept_fds = !!(fp->flags & FLAT_BINDER_FLAG_ACCEPTS_FDS);
+		node->txn_security_ctx =
+			!!(fp->flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX);
 	}
 	if (fp->cookie != node->cookie) {
 		binder_user_error("%d:%d sending u%016llx node %d, cookie mismatch %016llx != %016llx\n",
@@ -1906,6 +1910,9 @@ static void binder_transaction(struct binder_proc *proc,
 	struct binder_buffer_object *last_fixup_obj = NULL;
 	binder_size_t last_fixup_min_off = 0;
 	struct binder_context *context = proc->context;
+	char *secctx = NULL;
+	u32 secctx_sz = 0;
+	size_t secctx_space = 0;
 
 	e = binder_transaction_log_add(&binder_transaction_log);
 	e->call_type = reply ? 2 : !!(tr->flags & TF_ONE_WAY);
@@ -2066,6 +2073,24 @@ static void binder_transaction(struct binder_proc *proc,
 
 	trace_binder_transaction(reply, t, target_node);
 
+	if (target_node && target_node->txn_security_ctx) {
+		u32 secid;
+
+		security_task_getsecid(proc->tsk, &secid);
+		if (security_secid_to_secctx(secid, &secctx, &secctx_sz)) {
+			secctx = NULL;
+			return_error = BR_FAILED_REPLY;
+			goto err_binder_alloc_buf_failed;
+		}
+		/* stored after the scatter-gather buffers */
+		secctx_space = ALIGN(secctx_sz, sizeof(u64));
+		extra_buffers_size += secctx_space;
+		if (extra_buffers_size < secctx_space) {
+			return_error = BR_FAILED_REPLY;
+			goto err_binder_alloc_buf_failed;
+		}
+	}
+
 	t->buffer = binder_alloc_buf(target_proc, tr->data_size,
 		tr->offsets_size, extra_buffers_size,
 		!reply && (t->flags & TF_ONE_WAY));
@@ -2084,6 +2109,19 @@ static void binder_transaction(struct binder_proc *proc,
 	off_start = (binder_size_t *)(t->buffer->data +
 				      ALIGN(tr->data_size, sizeof(void *)));
 	offp = off_start;
+
+	if (secctx) {
+		u8 *kptr = (u8 *)t->buffer->data +
+			ALIGN(tr->data_size, sizeof(void *)) +
+			ALIGN(tr->offsets_size, sizeof(void *)) +
+			extra_buffers_size - secctx_space;
+
+		memcpy(kptr, secctx, secctx_sz);
+		t->security_ctx = (uintptr_t)kptr +
+			target_proc->user_buffer_offset;
+		security_release_secctx(secctx, secctx_sz);
+		secctx = NULL;
+	}
 
 	if (copy_from_user(t->buffer->data, (const void __user *)(uintptr_t)
 			   tr->data.ptr.buffer, tr->data_size)) {
@@ -2114,7 +2152,7 @@ static void binder_transaction(struct binder_proc *proc,
 	}
 	off_end = (void *)off_start + tr->offsets_size;
 	sg_bufp = (u8 *)(PTR_ALIGN(off_end, sizeof(void *)));
-	sg_buf_end = sg_bufp + extra_buffers_size;
+	sg_buf_end = sg_bufp + extra_buffers_size - secctx_space;
 	off_min = 0;
 	for (; offp < off_end; offp++) {
 		struct binder_object_header *hdr;
@@ -2284,6 +2322,8 @@ err_copy_data_failed:
 	t->buffer->transaction = NULL;
 	binder_free_buf(target_proc, t->buffer);
 err_binder_alloc_buf_failed:
+	if (secctx)
+		security_release_secctx(secctx, secctx_sz);
 	kfree(tcomplete);
 	binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
 err_alloc_tcomplete_failed:
@@ -2827,7 +2867,7 @@ retry:
 			break;
 		}
 
-		if (end - ptr < sizeof(tr) + 4)
+		if (end - ptr < sizeof(tr) + sizeof(binder_uintptr_t) + 4)
 			break;
 
 		switch (w->type) {
@@ -2996,12 +3036,24 @@ retry:
 					ALIGN(t->buffer->data_size,
 					    sizeof(void *));
 
-		if (put_user(cmd, (uint32_t __user *)ptr))
-			return -EFAULT;
-		ptr += sizeof(uint32_t);
-		if (copy_to_user(ptr, &tr, sizeof(tr)))
-			return -EFAULT;
-		ptr += sizeof(tr);
+		{
+			uint32_t br = cmd;
+
+			if (cmd == BR_TRANSACTION && t->security_ctx)
+				br = BR_TRANSACTION_SEC_CTX;
+			if (put_user(br, (uint32_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(uint32_t);
+			if (copy_to_user(ptr, &tr, sizeof(tr)))
+				return -EFAULT;
+			ptr += sizeof(tr);
+			if (br == BR_TRANSACTION_SEC_CTX) {
+				if (put_user(t->security_ctx,
+					     (binder_uintptr_t __user *)ptr))
+					return -EFAULT;
+				ptr += sizeof(binder_uintptr_t);
+			}
+		}
 
 		trace_binder_transaction_received(t);
 		binder_stat_br(proc, thread, cmd);
@@ -3309,7 +3361,16 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			goto err;
 		}
 		break;
-	case BINDER_SET_CONTEXT_MGR:
+	case BINDER_SET_CONTEXT_MGR_EXT:
+	case BINDER_SET_CONTEXT_MGR: {
+		struct flat_binder_object fbo;
+
+		memset(&fbo, 0, sizeof(fbo));
+		if (cmd == BINDER_SET_CONTEXT_MGR_EXT &&
+		    copy_from_user(&fbo, ubuf, sizeof(fbo))) {
+			ret = -EFAULT;
+			goto err;
+		}
 		if (context->binder_context_mgr_node) {
 			pr_err("BINDER_SET_CONTEXT_MGR already set\n");
 			ret = -EBUSY;
@@ -3339,7 +3400,10 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		context->binder_context_mgr_node->local_strong_refs++;
 		context->binder_context_mgr_node->has_strong_ref = 1;
 		context->binder_context_mgr_node->has_weak_ref = 1;
+		context->binder_context_mgr_node->txn_security_ctx =
+			!!(fbo.flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX);
 		break;
+	}
 	case BINDER_THREAD_EXIT:
 		binder_debug(BINDER_DEBUG_THREADS, "%d:%d exit\n",
 			     proc->pid, thread->pid);
