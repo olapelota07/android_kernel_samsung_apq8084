@@ -2542,8 +2542,17 @@ static int binder_thread_write(struct binder_proc *proc,
 				BUG_ON(!buffer->target_node->has_async_transaction);
 				if (list_empty(&buffer->target_node->async_todo))
 					buffer->target_node->has_async_transaction = 0;
-				else
-					list_move_tail(buffer->target_node->async_todo.next, &thread->todo);
+				else {
+					/*
+					 * Not thread->todo: the freeing thread may
+					 * never read (Android 12+ flushes
+					 * BC_FREE_BUFFER from non-looper threads),
+					 * which would strand the call.
+					 */
+					list_move_tail(buffer->target_node->async_todo.next,
+						       &proc->todo);
+					wake_up_interruptible(&proc->wait);
+				}
 			}
 			trace_binder_transaction_buffer_release(buffer);
 			binder_transaction_buffer_release(proc, buffer, NULL);
