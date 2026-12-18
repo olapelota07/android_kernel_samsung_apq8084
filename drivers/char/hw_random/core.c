@@ -385,10 +385,16 @@ int hwrng_register(struct hwrng *rng)
 	must_register_misc = (current_rng == NULL);
 	old_rng = current_rng;
 	if (!old_rng) {
-		err = hwrng_init(rng);
-		if (err)
-			goto out_unlock;
+		/*
+		 * khwrngd (started by hwrng_init) exits for good if it finds no
+		 * current_rng, so set it first.
+		 */
 		current_rng = rng;
+		err = hwrng_init(rng);
+		if (err) {
+			current_rng = NULL;
+			goto out_unlock;
+		}
 	}
 	err = 0;
 	if (must_register_misc) {
