@@ -28,6 +28,7 @@ enum {
 	IFA_ANYCAST,
 	IFA_CACHEINFO,
 	IFA_MULTICAST,
+	IFA_FLAGS,	/* u32, Android 13 requires it */
 	__IFA_MAX,
 };
 
