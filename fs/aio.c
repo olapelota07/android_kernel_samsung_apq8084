@@ -621,7 +621,7 @@ void aio_complete(struct kiocb *iocb, long res, long res2)
 	 */
 	if (unlikely(xchg(&iocb->ki_cancel,
 			  KIOCB_CANCELLED) == KIOCB_CANCELLED)) {
-		atomic_dec(&ctx->reqs_active);
+		/* reqs_active is dropped once, at put_rq */
 		/* Still need the wake_up in case free_ioctx is waiting */
 		goto put_rq;
 	}

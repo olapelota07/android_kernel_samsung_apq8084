@@ -1037,6 +1037,9 @@ static void ffs_aio_worker(struct work_struct *work)
 	if (io->read && ret > 0) {
 		if (ret > io->len) {
 			ret = -EOVERFLOW;
+		} else if (!atomic_inc_not_zero(&io->mm->mm_users)) {
+			/* the process is gone: nowhere to copy to */
+			ret = -EFAULT;
 		} else {
 			size_t left = ret, done = 0;
 			unsigned long i;
@@ -1054,6 +1057,7 @@ static void ffs_aio_worker(struct work_struct *work)
 				left -= n;
 			}
 			unuse_mm(io->mm);
+			mmput(io->mm);
 		}
 	}
 
@@ -1064,6 +1068,7 @@ static void ffs_aio_worker(struct work_struct *work)
 	usb_ep_free_request(io->ep, io->req);
 	/* may drop the file and the mm: nothing of them is used afterwards */
 	aio_complete(iocb, ret, ret);
+	mmdrop(io->mm);
 	kfree(io->buf);
 	kfree(io);
 }
@@ -1145,7 +1150,12 @@ static ssize_t ffs_epfile_aio(struct kiocb *iocb, const struct iovec *iov,
 	io->nr_segs = nr_segs;
 	io->len = len;
 	io->read = read;
-	io->mm = current->mm; /* exit_aio() waits for pending iocbs */
+	/*
+	 * exit_aio() does not wait for pending iocbs on this kernel: keep the
+	 * mm_struct alive until the worker is done with it.
+	 */
+	io->mm = current->mm;
+	atomic_inc(&io->mm->mm_count);
 	INIT_WORK(&io->work, ffs_aio_worker);
 
 	iocb->private = io;
@@ -1180,6 +1190,7 @@ static ssize_t ffs_epfile_aio(struct kiocb *iocb, const struct iovec *iov,
 unlock:
 	iocb->private = NULL;
 	spin_unlock_irq(&epfile->ffs->eps_lock);
+	mmdrop(io->mm);
 free_buf:
 	kfree(io->buf);
 free_io:
