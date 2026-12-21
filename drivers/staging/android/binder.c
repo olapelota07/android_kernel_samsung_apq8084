@@ -2073,6 +2073,21 @@ static void binder_transaction(struct binder_proc *proc,
 
 	trace_binder_transaction(reply, t, target_node);
 
+	/*
+	 * The sizes come from userspace as 64-bit values but the allocator
+	 * takes size_t, and the security context is added to them: reject
+	 * anything that could be truncated or wrap (a process never has more
+	 * than 4MB of buffer space).
+	 */
+	if (tr->data_size > SZ_4M || tr->offsets_size > SZ_4M ||
+	    extra_buffers_size > SZ_4M ||
+	    !IS_ALIGNED(extra_buffers_size, sizeof(u64))) {
+		binder_user_error("%d:%d got transaction with invalid sizes\n",
+				  proc->pid, thread->pid);
+		return_error = BR_FAILED_REPLY;
+		goto err_binder_alloc_buf_failed;
+	}
+
 	if (target_node && target_node->txn_security_ctx) {
 		u32 secid;
 
